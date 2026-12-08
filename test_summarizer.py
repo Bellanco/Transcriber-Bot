@@ -59,11 +59,18 @@ class SummaryInputTests(unittest.TestCase):
             summarizer._summary_output_budget("x" * length)
             for length in (100, 3000, 6000, 12000, 24000)
         ]
-        self.assertEqual(budgets[0], 1024)
+        self.assertGreaterEqual(budgets[0], summarizer.SUMMARY_MIN_OUTPUT_TOKENS)
         self.assertLess(budgets[0], budgets[1])
-        self.assertLess(budgets[1], budgets[2])
         self.assertEqual(budgets, sorted(budgets))
-        self.assertTrue(all(1024 <= value <= 4096 for value in budgets))
+        self.assertEqual(budgets[-1], summarizer.SUMMARY_MAX_OUTPUT_TOKENS)
+        self.assertTrue(
+            all(
+                summarizer.SUMMARY_MIN_OUTPUT_TOKENS
+                <= value
+                <= summarizer.SUMMARY_MAX_OUTPUT_TOKENS
+                for value in budgets
+            )
+        )
 
     def test_merge_batches_respect_input_limit_and_keep_partial_order(self) -> None:
         summaries = [f"• Tema {index}: " + ("detalle " * 900) for index in range(4)]
@@ -145,6 +152,9 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
         arguments = create.await_args.kwargs
         self.assertEqual(arguments["model"], summarizer.SUMMARY_MODEL)
         self.assertEqual(arguments["max_tokens"], summarizer._summary_output_budget(source))
+        self.assertLessEqual(
+            arguments["max_tokens"], summarizer.SUMMARY_MAX_OUTPUT_TOKENS
+        )
         self.assertEqual(arguments["timeout"], summarizer.SUMMARY_TIMEOUT_SECONDS)
         self.assertEqual(summarizer.groq_client.max_retries, 0)
         self.assertIn(source, arguments["messages"][1]["content"])
@@ -223,6 +233,32 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertLogs("summarizer", level="WARNING"):
                         self.assertIn("Detalle", await summarizer.summarize("Fuente."))
                 self.assertEqual(call.await_count, 2)
+
+    async def test_rate_limit_retry_respects_provider_delay(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        errors = [
+            RateLimitError(
+                "saturado",
+                response=httpx.Response(
+                    429, headers={"retry-after": "4.26"}, request=request
+                ),
+                body=None,
+            ),
+            RateLimitError(
+                "saturado; Please try again in 5.2s",
+                response=httpx.Response(429, request=request),
+                body=None,
+            ),
+        ]
+        for error, expected_delay in zip(errors, (4.26, 5.2)):
+            with self.subTest(expected_delay=expected_delay):
+                with patch(
+                    "summarizer._summarize_request",
+                    new=AsyncMock(side_effect=[error, topics_json()]),
+                ), patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                    with self.assertLogs("summarizer", level="WARNING"):
+                        await summarizer.summarize("Fuente.")
+                sleep.assert_awaited_once_with(expected_delay)
 
     async def test_non_transient_api_error_is_not_retried(self) -> None:
         request = httpx.Request("POST", "https://example.invalid")

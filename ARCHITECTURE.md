@@ -52,13 +52,17 @@ main.py
 - `posicion_inicial` ordena temas dentro de cada bloque o lote. La pasada de
   fusión recibe los resúmenes en orden y reconstruye el orden global
   aproximadamente; no es una posición exacta dentro de la transcripción.
-- El presupuesto por petición es `min(4096, max(1024, ceil(caracteres / 3) + 512))`
-  tokens de salida. Es una heurística de presupuesto, no un conteo real de tokens
-  ni una evaluación de calidad. El prompt adapta detalle y temas a la fuente.
+- El presupuesto por petición es
+  `min(950, max(512, ceil(caracteres / 3) + 512))` tokens de salida. El máximo
+  deja margen bajo el límite OTPM de 1.000 tokens observado en Groq. Es una
+  heurística, no un conteo real de tokens ni una evaluación de calidad; el prompt
+  mantiene sus instrucciones de detalle y fidelidad.
 - No se recortan los puntos a 32 palabras. `handlers.py` divide la entrega por
   el límite Telegram y conserva el seguimiento de mensajes para retención.
 - Cada bloque y llamada de fusión tiene `SUMMARY_MAX_RETRIES` intentos, timeout
   por llamada y backoff.
+  Los errores 429 respetan `Retry-After` o la espera indicada por Groq cuando
+  está disponible.
   Se desactivan los reintentos internos del SDK de resumen para evitar duplicar
   esta política. El timeout global contempla una llamada por bloque y hasta
   `n - 1` llamadas de fusión para `n` bloques en el caso habitual; si los

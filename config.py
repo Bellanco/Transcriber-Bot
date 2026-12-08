@@ -59,6 +59,8 @@ RETRY_BASE_SECONDS = 2.0
 # Timeout específico para la llamada de resumen (más corta que la transcripción).
 SUMMARY_TIMEOUT_SECONDS = 60
 SUMMARY_MAX_RETRIES = 2
+SUMMARY_MIN_OUTPUT_TOKENS = 512
+SUMMARY_MAX_OUTPUT_TOKENS = 950  # Margen bajo el límite OTPM de 1.000 tokens de Groq.
 
 # Guardarraíl mínimo de timeout para transcripción.
 # El handler calcula un timeout dinámico según duración/chunks y aplica al menos

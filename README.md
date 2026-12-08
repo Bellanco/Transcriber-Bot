@@ -69,11 +69,11 @@ respuestas recibidas y si quedaron pendientes.
 
 Se procesa toda la transcripción en bloques de hasta 12.000 caracteres,
 respetando párrafos y palabras cuando es posible. Cada bloque dispone de
-1.024 a 4.096 tokens de salida según su tamaño. Si hay varios bloques, una
-segunda pasada reconcilia temas repetidos y preguntas que reciben respuesta en
-otro bloque. Para entradas muy extensas, la fusión se hace jerárquicamente en
-lotes dentro del límite de entrada. Un único bloque no requiere esa llamada
-adicional.
+512 a 950 tokens de salida según su tamaño y el límite de Groq. Si hay varios
+bloques, una segunda pasada reconcilia temas repetidos y preguntas que reciben
+respuesta en otro bloque. Para entradas muy extensas, la fusión se hace
+jerárquicamente en lotes dentro del límite de entrada. Un único bloque no
+requiere esa llamada adicional.
 
 Un texto breve requiere una petición; las transcripciones largas requieren una
 por bloque y llamadas adicionales de fusión, ejecutadas secuencialmente, más

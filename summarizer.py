@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 import uuid
 
@@ -15,6 +16,8 @@ from config import (
     MAX_SUMMARY_INPUT,
     SUMMARY_TIMEOUT_SECONDS,
     SUMMARY_MAX_RETRIES,
+    SUMMARY_MIN_OUTPUT_TOKENS,
+    SUMMARY_MAX_OUTPUT_TOKENS,
     RETRY_BASE_SECONDS,
 )
 from formatter import (
@@ -43,14 +46,35 @@ def _provider_error_metadata(error: APIError) -> tuple[str, str]:
     )
 
 
+def _rate_limit_retry_delay(error: RateLimitError, attempt: int) -> float:
+    """Respeta la espera de Groq, con backoff local como mínimo."""
+    fallback = RETRY_BASE_SECONDS * attempt
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    retry_after = headers.get("retry-after") if headers else None
+    if retry_after:
+        try:
+            return max(fallback, float(retry_after.removesuffix("s")))
+        except ValueError:
+            pass
+
+    match = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", str(error), re.IGNORECASE)
+    if match:
+        return max(fallback, float(match.group(1)))
+    return fallback
+
+
 def _summary_chunks(text: str) -> list[str]:
     """Divide la fuente completa sin descartar los temas finales."""
     return split_text(text, limit=MAX_SUMMARY_INPUT)
 
 
 def _summary_output_budget(text: str) -> int:
-    """Reserva espacio para detalle y JSON sin imponer una longitud fija."""
-    return min(4096, max(1024, math.ceil(len(text) / 3) + 512))
+    """Escala con la fuente sin exceder el límite de salida del proveedor."""
+    return min(
+        SUMMARY_MAX_OUTPUT_TOKENS,
+        max(SUMMARY_MIN_OUTPUT_TOKENS, math.ceil(len(text) / 3) + 512),
+    )
 
 
 def _summary_merge_batches(summaries: list[str]) -> list[str]:
@@ -259,9 +283,14 @@ async def _summarize_chunk(
                     request_id,
                 )
                 raise
+            retry_delay = (
+                _rate_limit_retry_delay(e, attempt)
+                if isinstance(e, RateLimitError)
+                else RETRY_BASE_SECONDS * attempt
+            )
             logger.warning(
                 "Resumen %s: reintento por error transitorio en %s "
-                "(intento %s/%s, tipo=%s, HTTP=%s, request_id=%s)",
+                "(intento %s/%s, tipo=%s, HTTP=%s, request_id=%s, espera=%.2fs)",
                 operation_id,
                 stage,
                 attempt,
@@ -269,8 +298,9 @@ async def _summarize_chunk(
                 type(e).__name__,
                 status_code,
                 request_id,
+                retry_delay,
             )
-            await asyncio.sleep(RETRY_BASE_SECONDS * attempt)
+            await asyncio.sleep(retry_delay)
         except APIError as e:
             status_code, request_id = _provider_error_metadata(e)
             should_retry = bool(status_code.isdigit() and int(status_code) >= 500)
