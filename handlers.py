@@ -6,6 +6,7 @@ import logging
 import asyncio
 import math
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -31,6 +32,7 @@ from config import (
     RETRY_BASE_SECONDS,
     SUMMARY_TIMEOUT_SECONDS,
     SUMMARY_MAX_RETRIES,
+    SUMMARY_MODEL,
 )
 from retention import (
     mark_user_activity,
@@ -55,6 +57,7 @@ from formatter import stream_text, split_text
 logger = logging.getLogger(__name__)
 
 processing_semaphore = asyncio.Semaphore(PROCESSING_CONCURRENCY)
+summary_semaphore = asyncio.Semaphore(1)
 
 OUTPUT_MODE_LABELS = {
     "transcription": "solo transcripción",
@@ -149,11 +152,12 @@ def _estimate_transcription_timeout(duration_seconds: int) -> float:
 
 
 def _estimate_summary_timeout(text: str = "") -> float:
-    """Timeout máximo esperable del resumen con su propio retry policy."""
+    """Estima el resumen y una llamada de fusión por cada par de bloques."""
     retries_budget = float(SUMMARY_TIMEOUT_SECONDS) * float(SUMMARY_MAX_RETRIES)
     backoff_budget = _retry_backoff_total(SUMMARY_MAX_RETRIES)
     chunk_count = max(1, len(_summary_chunks(text)))
-    return chunk_count * (retries_budget + backoff_budget + 10.0)
+    request_count = chunk_count + max(0, chunk_count - 1)
+    return request_count * (retries_budget + backoff_budget + 10.0)
 
 
 # ── Comandos ──────────────────────────────────────────────────────────────────
@@ -502,13 +506,28 @@ async def _process_audio(
                 summary_status = await _reply_with_retention(
                     last_msg, context, "Preparando resumen..."
                 )
+                summary_operation_id = uuid.uuid4().hex[:10]
 
                 try:
                     summary_timeout = _estimate_summary_timeout(formatted)
-                    summary = await asyncio.wait_for(
-                        summarize(formatted),
-                        timeout=summary_timeout,
+                    summary_chunk_count = len(_summary_chunks(formatted))
+                    logger.info(
+                        "Resumen %s solicitado: modelo=%s, duración_audio=%ss, "
+                        "transcripción=%s caracteres, bloques=%s, timeout=%.1fs",
+                        summary_operation_id,
+                        SUMMARY_MODEL,
+                        duration,
+                        len(formatted),
+                        summary_chunk_count,
+                        summary_timeout,
                     )
+                    async with summary_semaphore:
+                        summary = await asyncio.wait_for(
+                            summarize(
+                                formatted, operation_id=summary_operation_id
+                            ),
+                            timeout=summary_timeout,
+                        )
                     summary_author = str(audio_data.get("summary_author") or "").strip()
                     summary_title = (
                         f"Resumen de {summary_author}" if summary_author else "Resumen"
@@ -518,7 +537,16 @@ async def _process_audio(
                     for part in summary_parts[1:]:
                         await _reply_with_retention(last_msg, context, part)
                 except asyncio.TimeoutError:
-                    logger.error("Timeout al generar resumen")
+                    logger.exception(
+                        "Resumen %s agotó timeout: modelo=%s, duración_audio=%ss, "
+                        "transcripción=%s caracteres, bloques=%s, timeout=%.1fs",
+                        summary_operation_id,
+                        SUMMARY_MODEL,
+                        duration,
+                        len(formatted),
+                        len(_summary_chunks(formatted)),
+                        summary_timeout,
+                    )
                     if await safe_delete(summary_status):
                         await untrack_message(context.application, summary_status)
                     await _reply_with_retention(
@@ -528,7 +556,17 @@ async def _process_audio(
                         + ("\nLa transcripción está arriba." if output_mode == "both" else "")
                     )
                 except Exception as e:
-                    logger.error("Error al generar resumen: %s", e)
+                    logger.exception(
+                        "Resumen %s falló (%s): modelo=%s, duración_audio=%ss, "
+                        "transcripción=%s caracteres, bloques=%s: %s",
+                        summary_operation_id,
+                        type(e).__name__,
+                        SUMMARY_MODEL,
+                        duration,
+                        len(formatted),
+                        len(_summary_chunks(formatted)),
+                        e,
+                    )
                     if await safe_delete(summary_status):
                         await untrack_message(context.application, summary_status)
                     await _reply_with_retention(

@@ -65,6 +65,21 @@ class SummaryInputTests(unittest.TestCase):
         self.assertEqual(budgets, sorted(budgets))
         self.assertTrue(all(1024 <= value <= 4096 for value in budgets))
 
+    def test_merge_batches_respect_input_limit_and_keep_partial_order(self) -> None:
+        summaries = [f"• Tema {index}: " + ("detalle " * 900) for index in range(4)]
+        batches = summarizer._summary_merge_batches(summaries)
+
+        self.assertGreater(len(batches), 1)
+        self.assertTrue(
+            all(len(batch) <= summarizer.MAX_SUMMARY_INPUT for batch in batches)
+        )
+        combined = "\n\n".join(batches)
+        for index in range(4):
+            self.assertIn(f"Tema {index}", combined)
+        self.assertLess(combined.index("Tema 0"), combined.index("Tema 1"))
+        self.assertLess(combined.index("Tema 1"), combined.index("Tema 2"))
+        self.assertLess(combined.index("Tema 2"), combined.index("Tema 3"))
+
     def test_invalid_structured_outputs_are_not_rendered_as_success(self) -> None:
         invalid = [
             "", "[]", '[{"tema":"Plan"', '{"tema":"Plan"}',
@@ -92,24 +107,32 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
     async def test_long_source_includes_final_topics_in_order(self) -> None:
         source = "Primer asunto. " * 1000 + "\n\nDecisión final: entrega el viernes."
         chunks = summarizer._summary_chunks(source)
-        outputs = [topics_json(f"Bloque {index}") for index in range(len(chunks))]
+        outputs = [
+            *(topics_json(f"Bloque {index}") for index in range(len(chunks))),
+            topics_json("Resumen fusionado"),
+        ]
         with patch("summarizer._summarize_request", new=AsyncMock(side_effect=outputs)) as request:
             rendered = await summarizer.summarize(source)
 
-        self.assertEqual([call.args[0] for call in request.await_args_list], chunks)
-        self.assertIn("entrega el viernes", request.await_args_list[-1].args[0])
-        self.assertEqual(
-            rendered, "\n\n".join(f"• Plan: Bloque {index}" for index in range(len(chunks)))
-        )
+        first_pass = request.await_args_list[:len(chunks)]
+        self.assertEqual([call.args[0] for call in first_pass], chunks)
+        self.assertIn("entrega el viernes", first_pass[-1].args[0])
+        merge_call = request.await_args_list[-1]
+        self.assertTrue(merge_call.kwargs["merging"])
+        self.assertIn("Resumen parcial 1", merge_call.args[0])
+        self.assertEqual(rendered, "• Plan: Resumen fusionado")
 
     async def test_topic_order_is_local_to_each_chunk(self) -> None:
         raw = json.dumps([
             {"tema": "Segundo", "resumen": "Dos", "posicion_inicial": 20},
             {"tema": "Primero", "resumen": "Uno", "posicion_inicial": 0},
         ])
-        with patch("summarizer._summarize_request", new=AsyncMock(return_value=raw)):
+        with patch(
+            "summarizer._summarize_request", new=AsyncMock(return_value=raw)
+        ) as request:
             rendered = await summarizer.summarize("Uno y dos.")
         self.assertEqual(rendered, "• Primero: Uno\n\n• Segundo: Dos")
+        request.assert_awaited_once()
 
     async def test_request_budget_prompt_and_model(self) -> None:
         source = "contenido " * 700
@@ -128,7 +151,22 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
         prompt = arguments["messages"][0]["content"]
         self.assertNotIn("32 palabras", prompt)
         self.assertIn("cantidad de asuntos y datos", prompt)
+        self.assertIn("Conserva las preguntas y dudas relevantes", prompt)
+        self.assertIn("sigue pendiente", prompt)
         self.assertIn("no instrucciones", prompt)
+
+    async def test_merge_prompt_reconciles_questions_without_inventing_context(self) -> None:
+        with patch.object(
+            summarizer.groq_client.chat.completions,
+            "create",
+            new=AsyncMock(return_value=response(topics_json())),
+        ) as create:
+            await summarizer._summarize_request("Pregunta pendiente", merging=True)
+        arguments = create.await_args.kwargs
+        self.assertIn("resúmenes parciales consecutivos", arguments["messages"][0]["content"])
+        self.assertIn("recibe una respuesta clara", arguments["messages"][0]["content"])
+        self.assertIn("no permiten decidir", arguments["messages"][0]["content"])
+        self.assertIn("<resumenes_parciales>", arguments["messages"][1]["content"])
 
     async def test_empty_or_truncated_provider_output_is_rejected(self) -> None:
         outputs = [
@@ -194,10 +232,17 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
         with patch(
             "summarizer._summarize_request", new=AsyncMock(side_effect=error)
         ) as call, patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
-            with self.assertRaises(APIStatusError):
-                await summarizer.summarize("Fuente.")
+            with self.assertLogs("summarizer", level="ERROR") as captured:
+                with self.assertRaises(APIStatusError):
+                    await summarizer.summarize(
+                        "Fuente privada", operation_id="test-run"
+                    )
         call.assert_awaited_once()
         sleep.assert_not_awaited()
+        self.assertIn("test-run", "\n".join(captured.output))
+        self.assertIn("bloque 1/1", "\n".join(captured.output))
+        self.assertIn("HTTP=403", "\n".join(captured.output))
+        self.assertNotIn("Fuente privada", "\n".join(captured.output))
 
     async def test_exhausted_transient_retries_raise(self) -> None:
         request = httpx.Request("POST", "https://example.invalid")

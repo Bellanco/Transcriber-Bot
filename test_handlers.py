@@ -260,13 +260,50 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(any(text.startswith("Resumen de Lucía Martín:") for text in message.texts))
 
+    async def test_parallel_audio_summaries_are_serialized(self) -> None:
+        messages = [
+            FakeIncomingMessage(size=1024, duration=10),
+            FakeIncomingMessage(size=1024, duration=10),
+        ]
+        context = make_context()
+        context.user_data["output_mode"] = "summary"
+        active_summaries = 0
+        max_active_summaries = 0
+
+        async def summarize_with_overlap_guard(
+            text: str, *, operation_id: str | None = None
+        ) -> str:
+            nonlocal active_summaries, max_active_summaries
+            active_summaries += 1
+            max_active_summaries = max(max_active_summaries, active_summaries)
+            await asyncio.sleep(0.01)
+            active_summaries -= 1
+            return "• Plan: detalle"
+
+        with patch("handlers.transcribe", new=AsyncMock(return_value=("texto", "texto"))):
+            with patch("handlers.summarize", new=summarize_with_overlap_guard):
+                await asyncio.gather(
+                    *(
+                        handlers.handle_audio(SimpleNamespace(message=message), context)
+                        for message in messages
+                    )
+                )
+
+        self.assertEqual(max_active_summaries, 1)
+        self.assertTrue(
+            all(
+                any(text.startswith("Resumen:") for text in message.texts)
+                for message in messages
+            )
+        )
+
     def test_summary_timeout_scales_with_actual_chunk_count(self) -> None:
         source = "Un asunto. " * 3000
         chunk_count = len(handlers._summary_chunks(source))
         self.assertGreater(chunk_count, 1)
         self.assertEqual(
             handlers._estimate_summary_timeout(source),
-            chunk_count * handlers._estimate_summary_timeout("Breve"),
+            (2 * chunk_count - 1) * handlers._estimate_summary_timeout("Breve"),
         )
 
     async def test_long_summary_is_sent_in_parts_with_retention(self) -> None:

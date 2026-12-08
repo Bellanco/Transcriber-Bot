@@ -64,19 +64,28 @@ Ver [ARCHITECTURE.md](ARCHITECTURE.md) para detalles completos.
 El resumen adapta el número de puntos y su detalle a la información y los temas
 de la transcripción, no solo a los minutos de audio. Los puntos pueden tener
 varias frases; el formateador no elimina palabras al superar una longitud fija.
+También conserva las preguntas y dudas relevantes, quién las planteó, las
+respuestas recibidas y si quedaron pendientes.
 
 Se procesa toda la transcripción en bloques de hasta 12.000 caracteres,
 respetando párrafos y palabras cuando es posible. Cada bloque dispone de
-1.024 a 4.096 tokens de salida según su tamaño. Los resultados se concatenan
-en orden, sin una segunda compresión que pueda eliminar temas finales.
-Un asunto que continúa en otro bloque puede aparecer en varios puntos; no se
-fusionan automáticamente asuntos con títulos parecidos.
+1.024 a 4.096 tokens de salida según su tamaño. Si hay varios bloques, una
+segunda pasada reconcilia temas repetidos y preguntas que reciben respuesta en
+otro bloque. Para entradas muy extensas, la fusión se hace jerárquicamente en
+lotes dentro del límite de entrada. Un único bloque no requiere esa llamada
+adicional.
 
 Un texto breve requiere una petición; las transcripciones largas requieren una
-por bloque, ejecutadas secuencialmente, más posibles reintentos. Esto aumenta
-coste y tiempo según la longitud. El timeout se ajusta al número real de bloques.
-Los resúmenes que exceden un mensaje se dividen para Telegram manteniendo la
-retención habitual.
+por bloque y llamadas adicionales de fusión, ejecutadas secuencialmente, más
+posibles reintentos. Esto aumenta coste y tiempo según la longitud. La fusión
+solo puede reconciliar información que siga presente en los resúmenes parciales;
+no garantiza recuperar omisiones ni resolver ambigüedades. El timeout se ajusta
+a la cantidad de bloques y fusiones prevista. Los resúmenes que exceden un
+mensaje se dividen para Telegram manteniendo la retención habitual.
+
+Los audios se pueden transcribir en paralelo, pero el bot genera los resúmenes
+de uno en uno para evitar solicitudes de resumen simultáneas a Groq. Si hay más
+de un resumen pendiente, el mensaje de estado permanece mientras espera su turno.
 
 Las respuestas vacías, JSON incompleto/inválido o salidas cortadas por el límite
 de tokens se reintentan de forma acotada y, si persiste el fallo, se informa del

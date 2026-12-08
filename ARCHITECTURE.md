@@ -44,17 +44,34 @@ main.py
 
 - `MAX_SUMMARY_INPUT = 12000` limita cada bloque de entrada, no la transcripción
   completa. `split_text` conserva el contenido y prioriza fronteras naturales.
-- `summarize` procesa bloques secuencialmente y concatena puntos en orden.
-  `posicion_inicial` ordena temas dentro de cada bloque; no se comparan posiciones
-  locales entre bloques ni se hace una fusión semántica posterior.
+- `summarize` procesa bloques secuencialmente y, cuando hay varios, fusiona sus
+  resúmenes en pasadas jerárquicas limitadas por `MAX_SUMMARY_INPUT`. La fusión
+  intenta combinar temas repetidos y preguntas respondidas en otros bloques;
+  trabaja solo con los datos que sobrevivieron a la primera pasada. Un único
+  bloque no necesita una llamada adicional.
+- `posicion_inicial` ordena temas dentro de cada bloque o lote. La pasada de
+  fusión recibe los resúmenes en orden y reconstruye el orden global
+  aproximadamente; no es una posición exacta dentro de la transcripción.
 - El presupuesto por petición es `min(4096, max(1024, ceil(caracteres / 3) + 512))`
   tokens de salida. Es una heurística de presupuesto, no un conteo real de tokens
   ni una evaluación de calidad. El prompt adapta detalle y temas a la fuente.
 - No se recortan los puntos a 32 palabras. `handlers.py` divide la entrega por
   el límite Telegram y conserva el seguimiento de mensajes para retención.
-- Cada bloque tiene `SUMMARY_MAX_RETRIES` intentos, timeout por llamada y backoff.
+- Cada bloque y llamada de fusión tiene `SUMMARY_MAX_RETRIES` intentos, timeout
+  por llamada y backoff.
   Se desactivan los reintentos internos del SDK de resumen para evitar duplicar
-  esta política. El timeout global contempla todos los bloques.
+  esta política. El timeout global contempla una llamada por bloque y hasta
+  `n - 1` llamadas de fusión para `n` bloques en el caso habitual; si los
+  resúmenes parciales son excepcionalmente extensos, la jerarquía puede requerir
+  más pasadas.
+- Las transcripciones pueden procesarse en paralelo, pero el handler serializa
+  las generaciones completas de resumen para no enviar simultáneamente
+  solicitudes de resumen independientes a Groq. El timeout propio empieza al
+  obtener el turno; el tiempo en cola no se confunde con un timeout del proveedor.
+- Los logs de resumen correlacionan cada ejecución y registran modelo, tamaños,
+  bloque/fusión, intento, duración, tipo y estado HTTP del error, además del ID
+  de petición del proveedor si está disponible. No registran transcripciones ni
+  respuestas generadas.
 - Las respuestas JSON inválidas o truncadas se reintentan; si un bloque falla,
   no se devuelve un resumen parcial. Texto plano no JSON conserva el fallback
   existente con logging visible.
