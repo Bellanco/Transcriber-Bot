@@ -49,6 +49,13 @@ class SummaryInputTests(unittest.TestCase):
     def test_short_source_uses_one_chunk(self) -> None:
         self.assertEqual(summarizer._summary_chunks("  Un tema.  "), ["Un tema."])
 
+    def test_short_opening_paragraph_does_not_create_extra_block(self) -> None:
+        source = "Introducción.\n\n" + ("palabra " * 1800)
+        chunks = summarizer._summary_chunks(source)
+        self.assertEqual(len(chunks), 2)
+        self.assertGreater(len(chunks[0]), 6000)
+        self.assertEqual("".join(source.split()), "".join("".join(chunks).split()))
+
     def test_exact_input_limit_and_one_character_over(self) -> None:
         limit = summarizer.MAX_SUMMARY_INPUT
         self.assertEqual(summarizer._summary_chunks("x" * limit), ["x" * limit])
@@ -74,7 +81,10 @@ class SummaryInputTests(unittest.TestCase):
 
     def test_merge_batches_respect_input_limit_and_keep_partial_order(self) -> None:
         summaries = [f"• Tema {index}: " + ("detalle " * 900) for index in range(4)]
-        batches = summarizer._summary_merge_batches(summaries)
+        batches = [
+            summarizer._merge_batch_text(batch)
+            for batch in summarizer._summary_merge_batches(summaries)
+        ]
 
         self.assertGreater(len(batches), 1)
         self.assertTrue(
@@ -195,6 +205,115 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     with self.assertRaises(ValueError):
                         await summarizer._summarize_request("Fuente.")
+
+    async def test_truncated_source_is_split_without_discarding_content(self) -> None:
+        source = "Primer asunto. " * 30 + "Decisión final. " * 30
+        call = AsyncMock(side_effect=[
+            summarizer.SummaryTruncatedError("truncado"),
+            topics_json("Inicio"), topics_json("Final"), topics_json("Fusionado"),
+        ])
+        extra = unittest.mock.Mock()
+        with patch("summarizer._summarize_request", new=call):
+            with self.assertLogs("summarizer", level="WARNING"):
+                result = await summarizer.summarize(source, on_extra_requests=extra)
+        source_calls = [c.args[0] for c in call.await_args_list if not c.kwargs["merging"]]
+        self.assertEqual(source_calls[0], source.strip())
+        self.assertEqual("".join(source.split()), "".join("".join(source_calls[1:]).split()))
+        self.assertEqual(len(source_calls), 3)
+        self.assertIn("Fusionado", result)
+        extra.assert_called_once_with(4)
+
+    async def test_truncated_merge_after_quota_wait_keeps_validated_parts(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        rate_limit = RateLimitError(
+            "Please try again in 5.52s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+        call = AsyncMock(side_effect=[
+            topics_json("Primero"), topics_json("Segundo"), topics_json("Tercero"),
+            rate_limit, summarizer.SummaryTruncatedError("truncado"),
+            topics_json("Segundo y tercero"),
+        ])
+        wait = AsyncMock()
+        extra = unittest.mock.Mock()
+        with patch("summarizer._summary_chunks", return_value=["A", "B", "C"]):
+            with patch("summarizer._summarize_request", new=call):
+                with patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                    with self.assertLogs("summarizer", level="WARNING"):
+                        result = await summarizer.summarize(
+                            "Fuente", on_rate_limit_wait=wait, on_extra_requests=extra
+                        )
+        self.assertEqual(call.await_count, 6)
+        self.assertEqual(call.await_args_list[3], call.await_args_list[4])
+        self.assertIn("Aviso:", result)
+        self.assertIn("Primero", result)
+        self.assertIn("Segundo y tercero", result)
+        self.assertNotIn("Fragmento truncado", result)
+        sleep.assert_awaited_once_with(7.52)
+        extra.assert_called_once_with(1)
+
+    async def test_unrecoverable_truncated_source_does_not_return_partial_result(self) -> None:
+        error = summarizer.SummaryTruncatedError("truncado")
+        with patch("summarizer._summarize_request", new=AsyncMock(side_effect=error)):
+            with self.assertLogs("summarizer", level="WARNING"):
+                with self.assertRaises(summarizer.SummaryTruncatedError):
+                    await summarizer.summarize("x")
+
+    async def test_failed_source_subdivision_does_not_return_partial_result(self) -> None:
+        call = AsyncMock(side_effect=[
+            summarizer.SummaryTruncatedError("truncado"),
+            topics_json("Primer bloque"),
+            ValueError("JSON incompleto"),
+            ValueError("JSON incompleto"),
+        ])
+        with patch("summarizer._summarize_request", new=call):
+            with patch("summarizer.asyncio.sleep", new=AsyncMock()):
+                with self.assertLogs("summarizer", level="WARNING"):
+                    with self.assertRaises(ValueError):
+                        await summarizer.summarize("Primera frase. Segunda frase.")
+        self.assertEqual(call.await_count, 4)
+
+    async def test_failed_merge_subdivision_does_not_return_partial_result(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        error = APIStatusError(
+            "prohibido", response=httpx.Response(403, request=request), body=None,
+        )
+        call = AsyncMock(side_effect=[
+            topics_json("Primero"), topics_json("Segundo"), topics_json("Tercero"),
+            summarizer.SummaryTruncatedError("truncado"), error,
+        ])
+        with patch("summarizer._summary_chunks", return_value=["A", "B", "C"]):
+            with patch("summarizer._summarize_request", new=call):
+                with self.assertLogs("summarizer", level="WARNING"):
+                    with self.assertRaises(APIStatusError):
+                        await summarizer.summarize("Fuente")
+        self.assertEqual(call.await_count, 5)
+
+    async def test_real_request_finish_length_after_rate_limit_preserves_both_partials(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        limit = RateLimitError(
+            "Please try again in 5.52s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+        outputs = [
+            response(topics_json("Fecha: viernes")),
+            response(topics_json("Responsable: Ana")),
+            limit,
+            response('[{"tema":"JSON incompleto"', "length"),
+        ]
+        with patch("summarizer._summary_chunks", return_value=["Inicio", "Final"]):
+            with patch.object(
+                summarizer.groq_client.chat.completions, "create",
+                new=AsyncMock(side_effect=outputs),
+            ) as create:
+                with patch("summarizer.asyncio.sleep", new=AsyncMock()):
+                    with self.assertLogs("summarizer", level="WARNING"):
+                        result = await summarizer.summarize("Fuente")
+        self.assertEqual(create.await_count, 4)
+        self.assertIn("Fecha: viernes", result)
+        self.assertIn("Responsable: Ana", result)
+        self.assertIn("Aviso:", result)
+        self.assertNotIn("JSON incompleto", result)
 
     async def test_invalid_json_is_retried(self) -> None:
         with patch(

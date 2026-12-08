@@ -43,12 +43,18 @@ main.py
 ## Resumen de transcripciones completas
 
 - `MAX_SUMMARY_INPUT = 12000` limita cada bloque de entrada, no la transcripción
-  completa. `split_text` conserva el contenido y prioriza fronteras naturales.
+  completa. La división conserva el contenido y evita fronteras naturales muy
+  tempranas cuando existe otra cerca del límite.
 - `summarize` procesa bloques secuencialmente y, cuando hay varios, fusiona sus
   resúmenes en pasadas jerárquicas limitadas por `MAX_SUMMARY_INPUT`. La fusión
   intenta combinar temas repetidos y preguntas respondidas en otros bloques;
   trabaja solo con los datos que sobrevivieron a la primera pasada. Un único
   bloque no necesita una llamada adicional.
+- Si una respuesta se trunca, se subdivide el bloque de entrada hasta seis
+  niveles. Una fusión truncada se divide por fragmentos de resúmenes validados;
+  si no cabe una fusión global, se entregan las partes con un aviso explícito.
+  Puede haber duplicados o relaciones entre partes que no se reconcilian. La
+  fragmentación no garantiza la fidelidad del modelo ni utiliza JSON truncado.
 - `posicion_inicial` ordena temas dentro de cada bloque o lote. La pasada de
   fusión recibe los resúmenes en orden y reconstruye el orden global
   aproximadamente; no es una posición exacta dentro de la transcripción.
@@ -63,9 +69,11 @@ main.py
   errores transitorios, timeout por llamada y backoff. Ante un 429 temporal,
   se conserva el progreso y se reintenta una vez la llamada afectada, tras el
   mayor plazo indicado por `Retry-After` o el mensaje de Groq, más dos segundos.
-  Si la petición es demasiado grande o el reintento falla, se informa del error.
+  Si el reintento se trunca, se subdivide la entrada; si la petición es demasiado
+  grande o el reintento falla por otra causa, se informa del error.
   El mensaje de estado de Telegram refleja la espera y la reanudación; el timeout
-  global se amplía por el tiempo de espera comunicado.
+  global se amplía por el tiempo de espera comunicado y las llamadas adicionales
+  de subdivisión.
   Se desactivan los reintentos internos del SDK de resumen para evitar duplicar
   esta política. El timeout global contempla una llamada por bloque y hasta
   `n - 1` llamadas de fusión para `n` bloques en el caso habitual; si los
@@ -79,8 +87,8 @@ main.py
   bloque/fusión, intento, duración, tipo y estado HTTP del error, además del ID
   de petición del proveedor si está disponible. No registran transcripciones ni
   respuestas generadas.
-- Las respuestas JSON inválidas o truncadas se reintentan, salvo si el error se
-  produce tras una espera por cuota; si un bloque falla, no se devuelve un
+- Las respuestas JSON inválidas se reintentan, salvo si el error se produce tras
+  una espera por cuota. Si un bloque no puede completarse, no se devuelve un
   resumen parcial. Texto plano no JSON conserva el fallback existente con
   logging visible.
 - Tests: `python -m unittest test_summarizer test_formatter test_handlers`,

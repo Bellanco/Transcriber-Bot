@@ -185,8 +185,18 @@ async def _summarize_with_timeout(
                 operation_id, exc_info=True,
             )
 
+    def add_request_budget(count: int) -> None:
+        nonlocal deadline
+        deadline += count * (
+            SUMMARY_TIMEOUT_SECONDS * SUMMARY_MAX_RETRIES
+            + _retry_backoff_total(SUMMARY_MAX_RETRIES) + 10.0
+        )
+
     task = asyncio.create_task(
-        summarize(text, operation_id=operation_id, on_rate_limit_wait=report_wait)
+        summarize(
+            text, operation_id=operation_id, on_rate_limit_wait=report_wait,
+            on_extra_requests=add_request_budget,
+        )
     )
     try:
         while True:

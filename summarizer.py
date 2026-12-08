@@ -32,6 +32,11 @@ logger = logging.getLogger(__name__)
 
 groq_client = AsyncGroq(api_key=GROQ_API_KEY, max_retries=0)
 SummaryWaitCallback = Callable[[float | None], Awaitable[None]]
+SummaryExtraRequestsCallback = Callable[[int], None]
+
+
+class SummaryTruncatedError(ValueError):
+    """La respuesta no terminó dentro del presupuesto de salida."""
 
 
 def _provider_error_metadata(error: APIError) -> tuple[str, str]:
@@ -80,9 +85,50 @@ def _rate_limit_retry_delay(error: RateLimitError, attempt: int) -> float:
     return max(delays) + RETRY_BASE_SECONDS
 
 
+def _split_summary_text(text: str, limit: int) -> list[str]:
+    """Evita fronteras naturales muy tempranas y conserva todo el texto."""
+    remaining = text.strip()
+    parts = []
+    while len(remaining) > limit:
+        cut = -1
+        for boundary in ("\n\n", "\n", ". ", " "):
+            cut = remaining.rfind(boundary, limit // 2, limit)
+            if cut > 0:
+                break
+        if cut <= 0:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(remaining[:cut].strip())
+        remaining = remaining[cut:].strip()
+    if remaining:
+        parts.append(remaining)
+    return [part for part in parts if part]
+
+
 def _summary_chunks(text: str) -> list[str]:
     """Divide la fuente completa sin descartar los temas finales."""
-    return split_text(text, limit=MAX_SUMMARY_INPUT)
+    return _split_summary_text(text, MAX_SUMMARY_INPUT)
+
+
+def _bisect_summary_text(text: str) -> list[str]:
+    midpoint = len(text) // 2
+    lower, upper = len(text) // 4, len(text) * 3 // 4
+    cut = midpoint
+    for boundary in ("\n\n", "\n", ". ", " "):
+        candidates = [
+            pos for pos in (
+                text.rfind(boundary, lower, midpoint),
+                text.find(boundary, midpoint, upper),
+            )
+            if pos > 0
+        ]
+        if candidates:
+            cut = min(candidates, key=lambda pos: abs(pos - midpoint))
+            if boundary == ". ":
+                cut += 1
+            break
+    return [part for part in (text[:cut].strip(), text[cut:].strip()) if part]
 
 
 def _summary_output_budget(text: str) -> int:
@@ -93,29 +139,33 @@ def _summary_output_budget(text: str) -> int:
     )
 
 
-def _summary_merge_batches(summaries: list[str]) -> list[str]:
-    """Agrupa resúmenes para fusionarlos sin superar el límite de entrada."""
+def _summary_merge_batches(summaries: list[str]) -> list[list[tuple[str, str]]]:
+    """Agrupa fragmentos manteniendo su contenido separado de las etiquetas."""
     limit = max(1, (MAX_SUMMARY_INPUT - 162) // 2)
-    entries = []
+    entries: list[tuple[str, str]] = []
     for index, summary in enumerate(summaries, start=1):
         parts = split_text(summary, limit=limit)
         entries.extend(
-            f"[Resumen parcial {index}, fragmento {part_index}]\n{part}"
+            (f"[Resumen parcial {index}, fragmento {part_index}]", part)
             for part_index, part in enumerate(parts, start=1)
         )
 
-    batches = []
-    current = []
+    batches: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
     for entry in entries:
-        candidate = "\n\n".join((*current, entry))
+        candidate = _merge_batch_text([*current, entry])
         if current and len(candidate) > MAX_SUMMARY_INPUT:
-            batches.append("\n\n".join(current))
+            batches.append(current)
             current = [entry]
         else:
             current.append(entry)
     if current:
-        batches.append("\n\n".join(current))
+        batches.append(current)
     return batches
+
+
+def _merge_batch_text(entries: list[tuple[str, str]]) -> str:
+    return "\n\n".join(f"{label}\n{part}" for label, part in entries)
 
 
 async def _summarize_request(text: str, *, merging: bool = False) -> str:
@@ -204,7 +254,7 @@ async def _summarize_request(text: str, *, merging: bool = False) -> str:
         raise ValueError("El servicio de resumen devolvió una respuesta sin opciones.")
     choice = response.choices[0]
     if choice.finish_reason == "length":
-        raise ValueError("El servicio de resumen agotó el límite de salida.")
+        raise SummaryTruncatedError("El servicio de resumen agotó el límite de salida.")
     if choice.finish_reason != "stop":
         raise ValueError("El servicio de resumen no completó la respuesta.")
     if not choice.message.content or not choice.message.content.strip():
@@ -296,6 +346,11 @@ async def _summarize_chunk(
                 len(rendered),
             )
             return rendered
+        except SummaryTruncatedError:
+            logger.warning(
+                "Resumen %s: respuesta truncada en %s", operation_id, stage
+            )
+            raise
         except ValueError as e:
             logger.warning(
                 "Resumen %s: respuesta inválida en %s, intento %s/%s: %s",
@@ -386,11 +441,94 @@ async def _summarize_chunk(
     raise RuntimeError("No hay intentos configurados para generar el resumen.")
 
 
+async def _summarize_source_parts(
+    text: str,
+    *,
+    operation_id: str,
+    stage: str,
+    on_rate_limit_wait: SummaryWaitCallback | None,
+    on_extra_requests: SummaryExtraRequestsCallback | None,
+    depth: int = 0,
+) -> list[str]:
+    try:
+        return [await _summarize_chunk(
+            text, operation_id=operation_id, stage=stage,
+            on_rate_limit_wait=on_rate_limit_wait,
+        )]
+    except SummaryTruncatedError:
+        if depth >= 6 or len(text) < 2:
+            logger.error("Resumen %s: no se pudo subdividir %s", operation_id, stage)
+            raise
+        parts = _bisect_summary_text(text)
+        if len(parts) < 2 or any(len(part) >= len(text) for part in parts):
+            logger.error("Resumen %s: no se pudo subdividir %s", operation_id, stage)
+            raise
+        logger.warning(
+            "Resumen %s: dividiendo %s en %s partes tras truncamiento",
+            operation_id, stage, len(parts),
+        )
+        if on_extra_requests:
+            on_extra_requests(2 * len(parts))
+        results = []
+        for index, part in enumerate(parts, start=1):
+            results.extend(await _summarize_source_parts(
+                part, operation_id=operation_id,
+                stage=f"{stage}, parte {index}/{len(parts)}",
+                on_rate_limit_wait=on_rate_limit_wait,
+                on_extra_requests=on_extra_requests, depth=depth + 1,
+            ))
+        return results
+
+
+async def _merge_entries(
+    entries: list[tuple[str, str]],
+    *,
+    operation_id: str,
+    stage: str,
+    on_rate_limit_wait: SummaryWaitCallback | None,
+    on_extra_requests: SummaryExtraRequestsCallback | None,
+    after_split: bool = False,
+) -> tuple[list[str], bool]:
+    if after_split and len(entries) == 1:
+        return [entries[0][1]], True
+    try:
+        result = await _summarize_chunk(
+            _merge_batch_text(entries), merging=True,
+            operation_id=operation_id, stage=stage,
+            on_rate_limit_wait=on_rate_limit_wait,
+        )
+        return [result], after_split
+    except SummaryTruncatedError:
+        if len(entries) == 1:
+            logger.warning(
+                "Resumen %s: conservando el parcial validado de %s", operation_id, stage
+            )
+            return [entries[0][1]], True
+        logger.warning(
+            "Resumen %s: dividiendo %s tras truncamiento (fragmentos=%s)",
+            operation_id, stage, len(entries),
+        )
+        midpoint = len(entries) // 2
+        groups = [entries[:midpoint], entries[midpoint:]]
+        if on_extra_requests:
+            on_extra_requests(sum(len(group) > 1 for group in groups))
+        results = []
+        for index, group in enumerate(groups, start=1):
+            parts, _ = await _merge_entries(
+                group, operation_id=operation_id, stage=f"{stage}, parte {index}/2",
+                on_rate_limit_wait=on_rate_limit_wait,
+                on_extra_requests=on_extra_requests, after_split=True,
+            )
+            results.extend(parts)
+        return results, True
+
+
 async def summarize(
     text: str,
     *,
     operation_id: str | None = None,
     on_rate_limit_wait: SummaryWaitCallback | None = None,
+    on_extra_requests: SummaryExtraRequestsCallback | None = None,
 ) -> str:
     """Resume bloques y reconcilia sus temas con fusiones jerárquicas."""
     operation_id = operation_id or uuid.uuid4().hex[:10]
@@ -408,10 +546,11 @@ async def summarize(
     summaries = []
     for index, chunk in enumerate(chunks, start=1):
         stage = f"bloque {index}/{len(chunks)}"
-        summaries.append(
-            await _summarize_chunk(
+        summaries.extend(
+            await _summarize_source_parts(
                 chunk, operation_id=operation_id, stage=stage,
                 on_rate_limit_wait=on_rate_limit_wait,
+                on_extra_requests=on_extra_requests,
             )
         )
     if len(summaries) == 1:
@@ -428,16 +567,25 @@ async def summarize(
             return summaries[0]
         batches = _summary_merge_batches(summaries)
         merged = []
+        partially_reconciled = False
         for index, batch in enumerate(batches, start=1):
             stage = f"fusión nivel {pass_index}, lote {index}/{len(batches)}"
-            merged.append(
-                await _summarize_chunk(
-                    batch,
-                    merging=True,
-                    operation_id=operation_id,
-                    stage=stage,
-                    on_rate_limit_wait=on_rate_limit_wait,
-                )
+            results, split = await _merge_entries(
+                batch, operation_id=operation_id, stage=stage,
+                on_rate_limit_wait=on_rate_limit_wait,
+                on_extra_requests=on_extra_requests,
+            )
+            merged.extend(results)
+            partially_reconciled |= split
+        if partially_reconciled:
+            logger.warning(
+                "Resumen %s: entregando partes sin reconciliación global por truncamiento",
+                operation_id,
+            )
+            return (
+                "Aviso: el resumen se ha generado en partes; algunos temas pueden "
+                "repetirse o no estar relacionados entre sí.\n\n"
+                + "\n\n".join(merged)
             )
         if (
             len(merged) >= len(summaries)

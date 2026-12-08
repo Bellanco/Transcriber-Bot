@@ -75,6 +75,12 @@ respuesta en otro bloque. Para entradas muy extensas, la fusión se hace
 jerárquicamente en lotes dentro del límite de entrada. Un único bloque no
 requiere esa llamada adicional.
 
+Si una respuesta se trunca, se divide la entrada afectada y se procesan sus
+partes. Cuando una fusión no cabe en una sola respuesta, se entregan las partes
+completas con un aviso: pueden existir temas repetidos o relaciones sin
+reconciliar entre ellas. No se entrega la respuesta truncada. Este mecanismo
+puede requerir más llamadas y no garantiza que el modelo conserve cada detalle.
+
 Un texto breve requiere una petición; las transcripciones largas requieren una
 por bloque y llamadas adicionales de fusión, ejecutadas secuencialmente, más
 posibles reintentos. Esto aumenta coste y tiempo según la longitud. La fusión
@@ -89,13 +95,14 @@ de un resumen pendiente, el mensaje de estado permanece mientras espera su turno
 Si Groq indica un límite temporal, el bot informa de la espera, respeta el mayor
 plazo indicado con un margen adicional y reintenta solo el bloque o la fusión
 afectados. Al continuar, actualiza el estado y conserva los bloques ya procesados.
-Si ese reintento falla, informa del error sin presentar un resumen incompleto.
+Si el reintento se trunca, se subdivide la entrada; ante otros fallos se informa
+del error sin presentar un resumen incompleto.
 
-Las respuestas vacías, JSON incompleto/inválido o salidas cortadas por el límite
-de tokens se reintentan de forma acotada, excepto si son el fallo posterior a
-una espera por cuota. En ese caso, o si persiste el fallo, se informa del error
-en lugar de mostrar un resumen parcial como completo. El fallback de texto plano
-existente se conserva con aviso en logs.
+Las respuestas vacías o JSON incompleto/inválido se reintentan de forma acotada,
+excepto si son el fallo posterior a una espera por cuota. Si persiste el error,
+se informa en lugar de mostrar un resumen parcial como completo. Si un bloque
+truncado no puede subdividirse más, también se informa del fallo. El fallback de
+texto plano existente se conserva con aviso en logs.
 
 Estas garantías de procesamiento se prueban con
 `python -m unittest test_summarizer test_formatter test_handlers` y mocks.

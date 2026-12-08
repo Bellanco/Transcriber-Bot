@@ -275,7 +275,8 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         max_active_summaries = 0
 
         async def summarize_with_overlap_guard(
-            text: str, *, operation_id: str | None = None, on_rate_limit_wait=None
+            text: str, *, operation_id: str | None = None, on_rate_limit_wait=None,
+            on_extra_requests=None,
         ) -> str:
             nonlocal active_summaries, max_active_summaries
             active_summaries += 1
@@ -349,7 +350,7 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
     async def test_summary_wait_extends_timeout_and_updates_status(self) -> None:
         status = FakeStatusMessage()
 
-        async def slow_summary(text, *, operation_id, on_rate_limit_wait):
+        async def slow_summary(text, *, operation_id, on_rate_limit_wait, on_extra_requests):
             await on_rate_limit_wait(0.08)
             await asyncio.sleep(0.04)
             await on_rate_limit_wait(None)
@@ -360,6 +361,16 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "Resumen completo")
         self.assertIn("Esperando", status.texts[0])
         self.assertEqual(status.texts[1], "Continuando con el resumen...")
+
+    async def test_adaptive_split_extends_summary_timeout(self) -> None:
+        async def split_summary(text, *, operation_id, on_rate_limit_wait, on_extra_requests):
+            on_extra_requests(1)
+            await asyncio.sleep(0.04)
+            return "Resumen completo"
+
+        with patch("handlers.summarize", new=split_summary):
+            result = await handlers._summarize_with_timeout("texto", "id", FakeStatusMessage(), 0.02)
+        self.assertEqual(result, "Resumen completo")
 
     async def test_summary_quota_wait_is_visible_until_summary_is_delivered(self) -> None:
         message = FakeIncomingMessage(size=1024, duration=10)
@@ -383,10 +394,47 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Continuando con el resumen...", message.texts)
         self.assertTrue(any(t.startswith("Resumen:") for t in message.texts))
 
+    async def test_truncated_merge_after_quota_wait_delivers_both_parts(self) -> None:
+        message = FakeIncomingMessage(size=1024, duration=10)
+        context = make_context()
+        context.user_data["output_mode"] = "summary"
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError(
+            "Please try again in 5.52s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+
+        def result(content: str, reason: str = "stop") -> SimpleNamespace:
+            return SimpleNamespace(choices=[
+                SimpleNamespace(message=SimpleNamespace(content=content), finish_reason=reason)
+            ])
+
+        outputs = [
+            result('[{"tema":"Fecha","resumen":"Viernes","posicion_inicial":0}]'),
+            result('[{"tema":"Responsable","resumen":"Ana","posicion_inicial":0}]'),
+            error,
+            result('[{"tema":"incompleto"', "length"),
+        ]
+        with patch("handlers.transcribe", new=AsyncMock(return_value=("texto", "texto"))):
+            with patch("summarizer._summary_chunks", return_value=["Inicio", "Final"]):
+                with patch("summarizer.groq_client.chat.completions.create",
+                           new=AsyncMock(side_effect=outputs)):
+                    with patch("summarizer.asyncio.sleep", new=AsyncMock()):
+                        with self.assertLogs("summarizer", level="WARNING"):
+                            await handlers.handle_audio(SimpleNamespace(message=message), context)
+        delivered = "\n".join(message.texts)
+        self.assertIn("Esperando aproximadamente 8 segundos", delivered)
+        self.assertIn("Continuando con el resumen", delivered)
+        self.assertIn("Aviso:", delivered)
+        self.assertIn("Viernes", delivered)
+        self.assertIn("Ana", delivered)
+        self.assertNotIn("No se pudo generar el resumen", delivered)
+        self.assertNotIn("incompleto", delivered)
+
     async def test_summary_timeout_still_cancels_stalled_work(self) -> None:
         cancelled = asyncio.Event()
 
-        async def stalled_summary(text, *, operation_id, on_rate_limit_wait):
+        async def stalled_summary(text, *, operation_id, on_rate_limit_wait, on_extra_requests):
             try:
                 await asyncio.Event().wait()
             finally:
@@ -401,7 +449,7 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def stalled_summary(text, *, operation_id, on_rate_limit_wait):
+        async def stalled_summary(text, *, operation_id, on_rate_limit_wait, on_extra_requests):
             try:
                 await on_rate_limit_wait(30)
                 started.set()
@@ -423,7 +471,7 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         status = FakeStatusMessage()
         status.edit_text = AsyncMock(side_effect=TelegramError("error temporal"))
 
-        async def successful_summary(text, *, operation_id, on_rate_limit_wait):
+        async def successful_summary(text, *, operation_id, on_rate_limit_wait, on_extra_requests):
             await on_rate_limit_wait(2)
             await on_rate_limit_wait(None)
             return "Resumen completo"
