@@ -7,6 +7,7 @@ import math
 import re
 import time
 import uuid
+from typing import Awaitable, Callable
 
 from groq import AsyncGroq, APIError, RateLimitError, APITimeoutError
 
@@ -30,6 +31,7 @@ from formatter import (
 logger = logging.getLogger(__name__)
 
 groq_client = AsyncGroq(api_key=GROQ_API_KEY, max_retries=0)
+SummaryWaitCallback = Callable[[float | None], Awaitable[None]]
 
 
 def _provider_error_metadata(error: APIError) -> tuple[str, str]:
@@ -47,21 +49,35 @@ def _provider_error_metadata(error: APIError) -> tuple[str, str]:
 
 
 def _rate_limit_retry_delay(error: RateLimitError, attempt: int) -> float:
-    """Respeta la espera de Groq, con backoff local como mínimo."""
+    """Usa la mayor espera indicada por Groq y añade un margen de seguridad."""
     fallback = RETRY_BASE_SECONDS * attempt
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None)
     retry_after = headers.get("retry-after") if headers else None
+    delays = [fallback]
     if retry_after:
         try:
-            return max(fallback, float(retry_after.removesuffix("s")))
+            delay = float(retry_after.removesuffix("s"))
+            if math.isfinite(delay) and delay >= 0:
+                delays.append(delay)
         except ValueError:
             pass
 
-    match = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", str(error), re.IGNORECASE)
+    match = re.search(
+        r"try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+)",
+        str(error), re.IGNORECASE,
+    )
     if match:
-        return max(fallback, float(match.group(1)))
-    return fallback
+        units = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+        delay = sum(
+            float(value) * units[unit.lower()]
+            for value, unit in re.findall(
+                r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", match.group(1), re.IGNORECASE
+            )
+        )
+        if math.isfinite(delay):
+            delays.append(delay)
+    return max(delays) + RETRY_BASE_SECONDS
 
 
 def _summary_chunks(text: str) -> list[str]:
@@ -236,7 +252,9 @@ async def _summarize_chunk(
     merging: bool = False,
     operation_id: str = "desconocida",
     stage: str = "resumen",
+    on_rate_limit_wait: SummaryWaitCallback | None = None,
 ) -> str:
+    rate_limit_retried = False
     for attempt in range(1, SUMMARY_MAX_RETRIES + 1):
         started_at = time.monotonic()
         logger.info(
@@ -248,7 +266,27 @@ async def _summarize_chunk(
             len(text),
         )
         try:
-            raw = await _summarize_request(text, merging=merging)
+            try:
+                raw = await _summarize_request(text, merging=merging)
+            except RateLimitError as e:
+                if "request too large" in str(e).lower():
+                    raise
+                status_code, request_id = _provider_error_metadata(e)
+                retry_delay = _rate_limit_retry_delay(e, attempt)
+                logger.warning(
+                    "Resumen %s: límite de Groq en %s "
+                    "(tipo=%s, HTTP=%s, request_id=%s, espera=%.2fs)",
+                    operation_id, stage, type(e).__name__, status_code,
+                    request_id, retry_delay,
+                )
+                rate_limit_retried = True
+                if on_rate_limit_wait:
+                    await on_rate_limit_wait(retry_delay)
+                await asyncio.sleep(retry_delay)
+                if on_rate_limit_wait:
+                    await on_rate_limit_wait(None)
+                logger.info("Resumen %s: reanudando %s tras la espera", operation_id, stage)
+                raw = await _summarize_request(text, merging=merging)
             rendered = _render_summary(raw)
             logger.info(
                 "Resumen %s: completado %s en %.2fs, salida=%s caracteres",
@@ -267,12 +305,20 @@ async def _summarize_chunk(
                 SUMMARY_MAX_RETRIES,
                 e,
             )
-            if attempt == SUMMARY_MAX_RETRIES:
+            if rate_limit_retried or attempt == SUMMARY_MAX_RETRIES:
                 raise
             await asyncio.sleep(RETRY_BASE_SECONDS * attempt)
-        except (RateLimitError, APITimeoutError) as e:
+        except RateLimitError as e:
             status_code, request_id = _provider_error_metadata(e)
-            if attempt == SUMMARY_MAX_RETRIES:
+            logger.error(
+                "Resumen %s: límite de Groq en %s sin recuperación "
+                "(tipo=%s, HTTP=%s, request_id=%s)",
+                operation_id, stage, type(e).__name__, status_code, request_id,
+            )
+            raise
+        except APITimeoutError as e:
+            status_code, request_id = _provider_error_metadata(e)
+            if rate_limit_retried or attempt == SUMMARY_MAX_RETRIES:
                 logger.error(
                     "Resumen %s: agotados los reintentos en %s "
                     "(tipo=%s, HTTP=%s, request_id=%s)",
@@ -283,11 +329,7 @@ async def _summarize_chunk(
                     request_id,
                 )
                 raise
-            retry_delay = (
-                _rate_limit_retry_delay(e, attempt)
-                if isinstance(e, RateLimitError)
-                else RETRY_BASE_SECONDS * attempt
-            )
+            retry_delay = RETRY_BASE_SECONDS * attempt
             logger.warning(
                 "Resumen %s: reintento por error transitorio en %s "
                 "(intento %s/%s, tipo=%s, HTTP=%s, request_id=%s, espera=%.2fs)",
@@ -304,7 +346,7 @@ async def _summarize_chunk(
         except APIError as e:
             status_code, request_id = _provider_error_metadata(e)
             should_retry = bool(status_code.isdigit() and int(status_code) >= 500)
-            if attempt == SUMMARY_MAX_RETRIES or not should_retry:
+            if rate_limit_retried or attempt == SUMMARY_MAX_RETRIES or not should_retry:
                 logger.error(
                     "Resumen %s: error de Groq en %s "
                     "(tipo=%s, HTTP=%s, request_id=%s, intento=%s/%s)",
@@ -344,7 +386,12 @@ async def _summarize_chunk(
     raise RuntimeError("No hay intentos configurados para generar el resumen.")
 
 
-async def summarize(text: str, *, operation_id: str | None = None) -> str:
+async def summarize(
+    text: str,
+    *,
+    operation_id: str | None = None,
+    on_rate_limit_wait: SummaryWaitCallback | None = None,
+) -> str:
     """Resume bloques y reconcilia sus temas con fusiones jerárquicas."""
     operation_id = operation_id or uuid.uuid4().hex[:10]
     chunks = _summary_chunks(text)
@@ -363,7 +410,8 @@ async def summarize(text: str, *, operation_id: str | None = None) -> str:
         stage = f"bloque {index}/{len(chunks)}"
         summaries.append(
             await _summarize_chunk(
-                chunk, operation_id=operation_id, stage=stage
+                chunk, operation_id=operation_id, stage=stage,
+                on_rate_limit_wait=on_rate_limit_wait,
             )
         )
     if len(summaries) == 1:
@@ -388,6 +436,7 @@ async def summarize(text: str, *, operation_id: str | None = None) -> str:
                     merging=True,
                     operation_id=operation_id,
                     stage=stage,
+                    on_rate_limit_wait=on_rate_limit_wait,
                 )
             )
         if (

@@ -86,11 +86,16 @@ mensaje se dividen para Telegram manteniendo la retención habitual.
 Los audios se pueden transcribir en paralelo, pero el bot genera los resúmenes
 de uno en uno para evitar solicitudes de resumen simultáneas a Groq. Si hay más
 de un resumen pendiente, el mensaje de estado permanece mientras espera su turno.
+Si Groq indica un límite temporal, el bot informa de la espera, respeta el mayor
+plazo indicado con un margen adicional y reintenta solo el bloque o la fusión
+afectados. Al continuar, actualiza el estado y conserva los bloques ya procesados.
+Si ese reintento falla, informa del error sin presentar un resumen incompleto.
 
 Las respuestas vacías, JSON incompleto/inválido o salidas cortadas por el límite
-de tokens se reintentan de forma acotada y, si persiste el fallo, se informa del
-error en lugar de mostrar un resumen parcial como completo. El fallback de
-texto plano existente se conserva con aviso en logs.
+de tokens se reintentan de forma acotada, excepto si son el fallo posterior a
+una espera por cuota. En ese caso, o si persiste el fallo, se informa del error
+en lugar de mostrar un resumen parcial como completo. El fallback de texto plano
+existente se conserva con aviso en logs.
 
 Estas garantías de procesamiento se prueban con
 `python -m unittest test_summarizer test_formatter test_handlers` y mocks.

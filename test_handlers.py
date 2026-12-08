@@ -7,6 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
+from groq import RateLimitError
+from telegram.error import TelegramError
+
 import handlers
 from config import LONG_AUDIO_THRESHOLD_SECONDS, MAX_FILE_SIZE_BYTES, MAX_TELEGRAM_LENGTH
 
@@ -271,7 +275,7 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         max_active_summaries = 0
 
         async def summarize_with_overlap_guard(
-            text: str, *, operation_id: str | None = None
+            text: str, *, operation_id: str | None = None, on_rate_limit_wait=None
         ) -> str:
             nonlocal active_summaries, max_active_summaries
             active_summaries += 1
@@ -341,6 +345,109 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertLogs("handlers", level="ERROR"):
                     await handlers.handle_audio(SimpleNamespace(message=message), context)
         self.assertTrue(any("No se pudo generar el resumen" in text for text in message.texts))
+
+    async def test_summary_wait_extends_timeout_and_updates_status(self) -> None:
+        status = FakeStatusMessage()
+
+        async def slow_summary(text, *, operation_id, on_rate_limit_wait):
+            await on_rate_limit_wait(0.08)
+            await asyncio.sleep(0.04)
+            await on_rate_limit_wait(None)
+            return "Resumen completo"
+
+        with patch("handlers.summarize", new=slow_summary):
+            result = await handlers._summarize_with_timeout("texto", "id", status, 0.02)
+        self.assertEqual(result, "Resumen completo")
+        self.assertIn("Esperando", status.texts[0])
+        self.assertEqual(status.texts[1], "Continuando con el resumen...")
+
+    async def test_summary_quota_wait_is_visible_until_summary_is_delivered(self) -> None:
+        message = FakeIncomingMessage(size=1024, duration=10)
+        context = make_context()
+        context.user_data["output_mode"] = "summary"
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError(
+            "Please try again in 47.7s",
+            response=httpx.Response(429, headers={"retry-after": "2"}, request=request),
+            body=None,
+        )
+        response = '[{"tema":"Plan","resumen":"Detalle","posicion_inicial":0}]'
+        call = AsyncMock(side_effect=[error, response])
+        with patch("handlers.transcribe", new=AsyncMock(return_value=("texto", "texto"))):
+            with patch("summarizer._summarize_request", new=call):
+                with patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                    with self.assertLogs("summarizer", level="WARNING"):
+                        await handlers.handle_audio(SimpleNamespace(message=message), context)
+        sleep.assert_awaited_once_with(49.7)
+        self.assertTrue(any("Esperando aproximadamente 50 segundos" in t for t in message.texts))
+        self.assertIn("Continuando con el resumen...", message.texts)
+        self.assertTrue(any(t.startswith("Resumen:") for t in message.texts))
+
+    async def test_summary_timeout_still_cancels_stalled_work(self) -> None:
+        cancelled = asyncio.Event()
+
+        async def stalled_summary(text, *, operation_id, on_rate_limit_wait):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        with patch("handlers.summarize", new=stalled_summary):
+            with self.assertRaises(asyncio.TimeoutError):
+                await handlers._summarize_with_timeout("texto", "id", FakeStatusMessage(), 0.01)
+        self.assertTrue(cancelled.is_set())
+
+    async def test_cancelling_summary_cancels_active_task(self) -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def stalled_summary(text, *, operation_id, on_rate_limit_wait):
+            try:
+                await on_rate_limit_wait(30)
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        with patch("handlers.summarize", new=stalled_summary):
+            task = asyncio.create_task(
+                handlers._summarize_with_timeout("texto", "id", FakeStatusMessage(), 1)
+            )
+            await started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(cancelled.is_set())
+
+    async def test_failed_wait_status_update_does_not_abort_summary(self) -> None:
+        status = FakeStatusMessage()
+        status.edit_text = AsyncMock(side_effect=TelegramError("error temporal"))
+
+        async def successful_summary(text, *, operation_id, on_rate_limit_wait):
+            await on_rate_limit_wait(2)
+            await on_rate_limit_wait(None)
+            return "Resumen completo"
+
+        with patch("handlers.summarize", new=successful_summary):
+            with self.assertLogs("handlers", level="WARNING") as logs:
+                result = await handlers._summarize_with_timeout("texto", "id", status, 1)
+        self.assertEqual(result, "Resumen completo")
+        self.assertEqual(status.edit_text.await_count, 2)
+        self.assertIn("no se pudo actualizar", "\n".join(logs.output))
+
+    async def test_exhausted_summary_rate_limit_is_visible(self) -> None:
+        message = FakeIncomingMessage(size=1024, duration=10)
+        context = make_context()
+        context.user_data["output_mode"] = "summary"
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError(
+            "saturado", response=httpx.Response(429, request=request), body=None
+        )
+        with patch("handlers.transcribe", new=AsyncMock(return_value=("texto", "texto"))):
+            with patch("handlers.summarize", new=AsyncMock(side_effect=error)):
+                with self.assertLogs("handlers", level="ERROR"):
+                    await handlers.handle_audio(SimpleNamespace(message=message), context)
+        self.assertTrue(any("servicio sigue limitado" in text for text in message.texts))
 
     def test_forwarded_sender_name_supports_hidden_users_and_chats(self) -> None:
         hidden_origin = SimpleNamespace(sender_user_name="Nombre oculto")

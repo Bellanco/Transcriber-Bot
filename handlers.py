@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+from groq import RateLimitError
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -158,6 +159,51 @@ def _estimate_summary_timeout(text: str = "") -> float:
     chunk_count = max(1, len(_summary_chunks(text)))
     request_count = chunk_count + max(0, chunk_count - 1)
     return request_count * (retries_budget + backoff_budget + 10.0)
+
+
+async def _summarize_with_timeout(
+    text: str, operation_id: str, status: Message, timeout: float
+) -> str:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+
+    async def report_wait(delay: float | None) -> None:
+        nonlocal deadline
+        if delay is None:
+            message = "Continuando con el resumen..."
+        else:
+            deadline += delay
+            message = (
+                "El servicio de resumen ha alcanzado su límite temporal.\n"
+                f"Esperando aproximadamente {math.ceil(delay)} segundos para continuar..."
+            )
+        try:
+            await status.edit_text(message)
+        except TelegramError:
+            logger.warning(
+                "Resumen %s: no se pudo actualizar el estado de espera en Telegram",
+                operation_id, exc_info=True,
+            )
+
+    task = asyncio.create_task(
+        summarize(text, operation_id=operation_id, on_rate_limit_wait=report_wait)
+    )
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                {task}, timeout=max(0.0, deadline - loop.time())
+            )
+            if done:
+                return await task
+            if loop.time() >= deadline:
+                raise asyncio.TimeoutError
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 # ── Comandos ──────────────────────────────────────────────────────────────────
@@ -522,11 +568,8 @@ async def _process_audio(
                         summary_timeout,
                     )
                     async with summary_semaphore:
-                        summary = await asyncio.wait_for(
-                            summarize(
-                                formatted, operation_id=summary_operation_id
-                            ),
-                            timeout=summary_timeout,
+                        summary = await _summarize_with_timeout(
+                            formatted, summary_operation_id, summary_status, summary_timeout
                         )
                     summary_author = str(audio_data.get("summary_author") or "").strip()
                     summary_title = (
@@ -572,7 +615,12 @@ async def _process_audio(
                     await _reply_with_retention(
                         last_msg,
                         context,
-                        "No se pudo generar el resumen por un error del servicio."
+                        (
+                            "No se pudo generar el resumen: el servicio sigue limitado. "
+                            "Inténtalo de nuevo más tarde."
+                            if isinstance(e, RateLimitError)
+                            else "No se pudo generar el resumen por un error del servicio."
+                        )
                         + ("\nLa transcripción está arriba." if output_mode == "both" else "")
                     )
 

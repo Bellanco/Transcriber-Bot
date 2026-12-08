@@ -245,12 +245,16 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                 body=None,
             ),
             RateLimitError(
-                "saturado; Please try again in 5.2s",
-                response=httpx.Response(429, request=request),
+                "saturado; Please try again in 47.7s",
+                response=httpx.Response(429, headers={"retry-after": "2"}, request=request),
                 body=None,
             ),
+            RateLimitError(
+                "Please try again in 1m2.5s",
+                response=httpx.Response(429, request=request), body=None,
+            ),
         ]
-        for error, expected_delay in zip(errors, (4.26, 5.2)):
+        for error, expected_delay in zip(errors, (6.26, 49.7, 64.5)):
             with self.subTest(expected_delay=expected_delay):
                 with patch(
                     "summarizer._summarize_request",
@@ -259,6 +263,66 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertLogs("summarizer", level="WARNING"):
                         await summarizer.summarize("Fuente.")
                 sleep.assert_awaited_once_with(expected_delay)
+
+    async def test_rate_limit_retries_only_affected_blocks_and_reports_wait(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError(
+            "Please try again in 3s",
+            response=httpx.Response(429, request=request),
+            body=None,
+        )
+        calls = AsyncMock(side_effect=[
+            topics_json("Inicio"), error, topics_json("Final"),
+            error, topics_json("Fusionado"),
+        ])
+        report_wait = AsyncMock()
+        with patch("summarizer._summary_chunks", return_value=["Inicio", "Final"]):
+            with patch("summarizer._summarize_request", new=calls):
+                with patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                    with self.assertLogs("summarizer", level="WARNING"):
+                        result = await summarizer.summarize(
+                            "Fuente", on_rate_limit_wait=report_wait
+                        )
+
+        self.assertIn("Fusionado", result)
+        self.assertEqual([call.args[0] for call in calls.await_args_list[:3]],
+                         ["Inicio", "Final", "Final"])
+        self.assertTrue(calls.await_args_list[3].kwargs["merging"])
+        self.assertEqual(calls.await_args_list[3], calls.await_args_list[4])
+        self.assertEqual(sleep.await_count, 2)
+        self.assertEqual(
+            [call.args[0] for call in report_wait.await_args_list],
+            [5.0, None, 5.0, None],
+        )
+
+    async def test_another_error_after_quota_wait_is_not_retried(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError(
+            "Please try again in 3s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+        for second_error in (error, APITimeoutError(request=request), ValueError("JSON")):
+            with self.subTest(error=type(second_error).__name__):
+                call = AsyncMock(side_effect=[error, second_error])
+                with patch("summarizer._summarize_request", new=call):
+                    with patch("summarizer.asyncio.sleep", new=AsyncMock()):
+                        with self.assertLogs("summarizer", level="WARNING"):
+                            with self.assertRaises(type(second_error)):
+                                await summarizer.summarize("Fuente")
+                self.assertEqual(call.await_count, 2)
+
+    async def test_oversized_request_is_not_retried_as_temporary_quota(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError(
+            "Request too large", response=httpx.Response(429, request=request), body=None,
+        )
+        with patch("summarizer._summarize_request", new=AsyncMock(side_effect=error)) as call:
+            with patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                with self.assertLogs("summarizer", level="ERROR"):
+                    with self.assertRaises(RateLimitError):
+                        await summarizer.summarize("Fuente")
+        call.assert_awaited_once()
+        sleep.assert_not_awaited()
 
     async def test_non_transient_api_error_is_not_retried(self) -> None:
         request = httpx.Request("POST", "https://example.invalid")

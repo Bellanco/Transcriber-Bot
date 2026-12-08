@@ -59,10 +59,13 @@ main.py
   mantiene sus instrucciones de detalle y fidelidad.
 - No se recortan los puntos a 32 palabras. `handlers.py` divide la entrega por
   el límite Telegram y conserva el seguimiento de mensajes para retención.
-- Cada bloque y llamada de fusión tiene `SUMMARY_MAX_RETRIES` intentos, timeout
-  por llamada y backoff.
-  Los errores 429 respetan `Retry-After` o la espera indicada por Groq cuando
-  está disponible.
+- Cada bloque y llamada de fusión tiene `SUMMARY_MAX_RETRIES` intentos para
+  errores transitorios, timeout por llamada y backoff. Ante un 429 temporal,
+  se conserva el progreso y se reintenta una vez la llamada afectada, tras el
+  mayor plazo indicado por `Retry-After` o el mensaje de Groq, más dos segundos.
+  Si la petición es demasiado grande o el reintento falla, se informa del error.
+  El mensaje de estado de Telegram refleja la espera y la reanudación; el timeout
+  global se amplía por el tiempo de espera comunicado.
   Se desactivan los reintentos internos del SDK de resumen para evitar duplicar
   esta política. El timeout global contempla una llamada por bloque y hasta
   `n - 1` llamadas de fusión para `n` bloques en el caso habitual; si los
@@ -76,9 +79,10 @@ main.py
   bloque/fusión, intento, duración, tipo y estado HTTP del error, además del ID
   de petición del proveedor si está disponible. No registran transcripciones ni
   respuestas generadas.
-- Las respuestas JSON inválidas o truncadas se reintentan; si un bloque falla,
-  no se devuelve un resumen parcial. Texto plano no JSON conserva el fallback
-  existente con logging visible.
+- Las respuestas JSON inválidas o truncadas se reintentan, salvo si el error se
+  produce tras una espera por cuota; si un bloque falla, no se devuelve un
+  resumen parcial. Texto plano no JSON conserva el fallback existente con
+  logging visible.
 - Tests: `python -m unittest test_summarizer test_formatter test_handlers`,
   exclusivamente con fixtures y mocks; no prueban fidelidad de un modelo real.
 
