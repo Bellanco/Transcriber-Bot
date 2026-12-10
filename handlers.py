@@ -172,7 +172,7 @@ async def _summarize_with_timeout(
         if delay is None:
             message = "Continuando con el resumen..."
         else:
-            deadline += delay
+            deadline += delay + SUMMARY_TIMEOUT_SECONDS
             message = (
                 "El servicio de resumen ha alcanzado su límite temporal.\n"
                 f"Esperando aproximadamente {math.ceil(delay)} segundos para continuar..."

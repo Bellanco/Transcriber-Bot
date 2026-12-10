@@ -17,6 +17,8 @@ from config import (
     MAX_SUMMARY_INPUT,
     SUMMARY_TIMEOUT_SECONDS,
     SUMMARY_MAX_RETRIES,
+    SUMMARY_RATE_LIMIT_RETRIES,
+    SUMMARY_MAX_RATE_LIMIT_WAIT,
     SUMMARY_MIN_OUTPUT_TOKENS,
     SUMMARY_MAX_OUTPUT_TOKENS,
     RETRY_BASE_SECONDS,
@@ -59,7 +61,7 @@ def _rate_limit_retry_delay(error: RateLimitError, attempt: int) -> float:
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None)
     retry_after = headers.get("retry-after") if headers else None
-    delays = [fallback]
+    delays = []
     if retry_after:
         try:
             delay = float(retry_after.removesuffix("s"))
@@ -82,7 +84,9 @@ def _rate_limit_retry_delay(error: RateLimitError, attempt: int) -> float:
         )
         if math.isfinite(delay):
             delays.append(delay)
-    return max(delays) + RETRY_BASE_SECONDS
+    if not delays:
+        delays.append(60.0)
+    return max(fallback, *delays) + RETRY_BASE_SECONDS
 
 
 def _split_summary_text(text: str, limit: int) -> list[str]:
@@ -316,27 +320,36 @@ async def _summarize_chunk(
             len(text),
         )
         try:
-            try:
-                raw = await _summarize_request(text, merging=merging)
-            except RateLimitError as e:
-                if "request too large" in str(e).lower():
-                    raise
-                status_code, request_id = _provider_error_metadata(e)
-                retry_delay = _rate_limit_retry_delay(e, attempt)
-                logger.warning(
-                    "Resumen %s: límite de Groq en %s "
-                    "(tipo=%s, HTTP=%s, request_id=%s, espera=%.2fs)",
-                    operation_id, stage, type(e).__name__, status_code,
-                    request_id, retry_delay,
-                )
-                rate_limit_retried = True
-                if on_rate_limit_wait:
-                    await on_rate_limit_wait(retry_delay)
-                await asyncio.sleep(retry_delay)
-                if on_rate_limit_wait:
-                    await on_rate_limit_wait(None)
-                logger.info("Resumen %s: reanudando %s tras la espera", operation_id, stage)
-                raw = await _summarize_request(text, merging=merging)
+            for quota_attempt in range(SUMMARY_RATE_LIMIT_RETRIES + 1):
+                try:
+                    raw = await _summarize_request(text, merging=merging)
+                    break
+                except RateLimitError as e:
+                    if "request too large" in str(e).lower():
+                        raise
+                    retry_delay = _rate_limit_retry_delay(e, quota_attempt + 1)
+                    if quota_attempt == SUMMARY_RATE_LIMIT_RETRIES:
+                        raise
+                    if retry_delay > SUMMARY_MAX_RATE_LIMIT_WAIT:
+                        logger.warning(
+                            "Resumen %s: espera de cuota demasiado larga en %s (%.2fs)",
+                            operation_id, stage, retry_delay,
+                        )
+                        raise
+                    status_code, request_id = _provider_error_metadata(e)
+                    logger.warning(
+                        "Resumen %s: límite de Groq en %s "
+                        "(tipo=%s, HTTP=%s, request_id=%s, espera=%.2fs, reintento=%s/%s)",
+                        operation_id, stage, type(e).__name__, status_code,
+                        request_id, retry_delay, quota_attempt + 1, SUMMARY_RATE_LIMIT_RETRIES,
+                    )
+                    rate_limit_retried = True
+                    if on_rate_limit_wait:
+                        await on_rate_limit_wait(retry_delay)
+                    await asyncio.sleep(retry_delay)
+                    if on_rate_limit_wait:
+                        await on_rate_limit_wait(None)
+                    logger.info("Resumen %s: reanudando %s tras la espera", operation_id, stage)
             rendered = _render_summary(raw)
             logger.info(
                 "Resumen %s: completado %s en %.2fs, salida=%s caracteres",
@@ -582,11 +595,7 @@ async def summarize(
                 "Resumen %s: entregando partes sin reconciliación global por truncamiento",
                 operation_id,
             )
-            return (
-                "Aviso: el resumen se ha generado en partes; algunos temas pueden "
-                "repetirse o no estar relacionados entre sí.\n\n"
-                + "\n\n".join(merged)
-            )
+            return "\n\n".join(merged)
         if (
             len(merged) >= len(summaries)
             and sum(map(len, merged)) >= sum(map(len, summaries))

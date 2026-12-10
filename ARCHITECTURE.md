@@ -52,7 +52,7 @@ main.py
   bloque no necesita una llamada adicional.
 - Si una respuesta se trunca, se subdivide el bloque de entrada hasta seis
   niveles. Una fusión truncada se divide por fragmentos de resúmenes validados;
-  si no cabe una fusión global, se entregan las partes con un aviso explícito.
+  si no cabe una fusión global, se entregan las partes y se registra un aviso.
   Puede haber duplicados o relaciones entre partes que no se reconcilian. La
   fragmentación no garantiza la fidelidad del modelo ni utiliza JSON truncado.
 - `posicion_inicial` ordena temas dentro de cada bloque o lote. La pasada de
@@ -67,8 +67,10 @@ main.py
   el límite Telegram y conserva el seguimiento de mensajes para retención.
 - Cada bloque y llamada de fusión tiene `SUMMARY_MAX_RETRIES` intentos para
   errores transitorios, timeout por llamada y backoff. Ante un 429 temporal,
-  se conserva el progreso y se reintenta una vez la llamada afectada, tras el
-  mayor plazo indicado por `Retry-After` o el mensaje de Groq, más dos segundos.
+  se conserva el progreso y se reintenta la llamada afectada hasta cuatro veces,
+  tras el mayor plazo indicado por `Retry-After` o el mensaje de Groq, más dos
+  segundos. Si no indica plazo, se espera un minuto más el margen. Una espera
+  superior a 120 segundos se comunica como error.
   Si el reintento se trunca, se subdivide la entrada; si la petición es demasiado
   grande o el reintento falla por otra causa, se informa del error.
   El mensaje de estado de Telegram refleja la espera y la reanudación; el timeout

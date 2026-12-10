@@ -394,6 +394,30 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Continuando con el resumen...", message.texts)
         self.assertTrue(any(t.startswith("Resumen:") for t in message.texts))
 
+    async def test_repeated_quota_errors_update_status_and_deliver_summary(self) -> None:
+        message = FakeIncomingMessage(size=1024, duration=10)
+        context = make_context()
+        context.user_data["output_mode"] = "summary"
+        request = httpx.Request("POST", "https://example.invalid")
+        errors = [
+            RateLimitError(
+                f"Please try again in {seconds}s",
+                response=httpx.Response(429, request=request), body=None,
+            )
+            for seconds in ("8", "37.86")
+        ]
+        result = '[{"tema":"Plan","resumen":"Detalle","posicion_inicial":0}]'
+        with patch("handlers.transcribe", new=AsyncMock(return_value=("texto", "texto"))):
+            with patch("summarizer._summarize_request", new=AsyncMock(side_effect=[*errors, result])):
+                with patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                    with self.assertLogs("summarizer", level="WARNING"):
+                        await handlers.handle_audio(SimpleNamespace(message=message), context)
+        self.assertEqual([x.args[0] for x in sleep.await_args_list], [10.0, 39.86])
+        self.assertTrue(any("10 segundos" in t for t in message.texts))
+        self.assertTrue(any("40 segundos" in t for t in message.texts))
+        self.assertTrue(any(t.startswith("Resumen:") for t in message.texts))
+        self.assertFalse(any("No se pudo generar" in t for t in message.texts))
+
     async def test_truncated_merge_after_quota_wait_delivers_both_parts(self) -> None:
         message = FakeIncomingMessage(size=1024, duration=10)
         context = make_context()
@@ -425,7 +449,7 @@ class HandleAudioTests(unittest.IsolatedAsyncioTestCase):
         delivered = "\n".join(message.texts)
         self.assertIn("Esperando aproximadamente 8 segundos", delivered)
         self.assertIn("Continuando con el resumen", delivered)
-        self.assertIn("Aviso:", delivered)
+        self.assertNotIn("Aviso:", delivered)
         self.assertIn("Viernes", delivered)
         self.assertIn("Ana", delivered)
         self.assertNotIn("No se pudo generar el resumen", delivered)

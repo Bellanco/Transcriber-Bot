@@ -245,7 +245,7 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                         )
         self.assertEqual(call.await_count, 6)
         self.assertEqual(call.await_args_list[3], call.await_args_list[4])
-        self.assertIn("Aviso:", result)
+        self.assertNotIn("Aviso:", result)
         self.assertIn("Primero", result)
         self.assertIn("Segundo y tercero", result)
         self.assertNotIn("Fragmento truncado", result)
@@ -312,7 +312,7 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(create.await_count, 4)
         self.assertIn("Fecha: viernes", result)
         self.assertIn("Responsable: Ana", result)
-        self.assertIn("Aviso:", result)
+        self.assertNotIn("Aviso:", result)
         self.assertNotIn("JSON incompleto", result)
 
     async def test_invalid_json_is_retried(self) -> None:
@@ -372,8 +372,11 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                 "Please try again in 1m2.5s",
                 response=httpx.Response(429, request=request), body=None,
             ),
+            RateLimitError(
+                "saturado", response=httpx.Response(429, request=request), body=None,
+            ),
         ]
-        for error, expected_delay in zip(errors, (6.26, 49.7, 64.5)):
+        for error, expected_delay in zip(errors, (6.26, 49.7, 64.5, 62.0)):
             with self.subTest(expected_delay=expected_delay):
                 with patch(
                     "summarizer._summarize_request",
@@ -420,7 +423,7 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
             "Please try again in 3s",
             response=httpx.Response(429, request=request), body=None,
         )
-        for second_error in (error, APITimeoutError(request=request), ValueError("JSON")):
+        for second_error in (APITimeoutError(request=request), ValueError("JSON")):
             with self.subTest(error=type(second_error).__name__):
                 call = AsyncMock(side_effect=[error, second_error])
                 with patch("summarizer._summarize_request", new=call):
@@ -429,6 +432,48 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                             with self.assertRaises(type(second_error)):
                                 await summarizer.summarize("Fuente")
                 self.assertEqual(call.await_count, 2)
+
+    async def test_repeated_quota_errors_wait_without_restarting_blocks(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        first = RateLimitError(
+            "ITPM: Please try again in 8s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+        second = RateLimitError(
+            "OTPM: Please try again in 37.86s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+        call = AsyncMock(side_effect=[
+            topics_json("Inicio"), topics_json("Final"), first, second, topics_json("Unido")
+        ])
+        report = AsyncMock()
+        with patch("summarizer._summary_chunks", return_value=["Inicio", "Final"]):
+            with patch("summarizer._summarize_request", new=call):
+                with patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                    with self.assertLogs("summarizer", level="WARNING"):
+                        result = await summarizer.summarize("Fuente", on_rate_limit_wait=report)
+        self.assertIn("Unido", result)
+        self.assertEqual(call.await_count, 5)
+        self.assertEqual(call.await_args_list[2], call.await_args_list[3])
+        self.assertEqual(call.await_args_list[3], call.await_args_list[4])
+        self.assertEqual([x.args[0] for x in sleep.await_args_list], [10.0, 39.86])
+        self.assertEqual([x.args[0] for x in report.await_args_list], [10.0, None, 39.86, None])
+
+    async def test_quota_retries_are_bounded_and_excessive_wait_fails(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        for message, expected_calls in (
+            ("Please try again in 1s", summarizer.SUMMARY_RATE_LIMIT_RETRIES + 1),
+            ("Please try again in 1h", 1),
+        ):
+            error = RateLimitError(message, response=httpx.Response(429, request=request), body=None)
+            with self.subTest(message=message):
+                call = AsyncMock(side_effect=error)
+                with patch("summarizer._summarize_request", new=call):
+                    with patch("summarizer.asyncio.sleep", new=AsyncMock()):
+                        with self.assertLogs("summarizer", level="WARNING"):
+                            with self.assertRaises(RateLimitError):
+                                await summarizer.summarize("Fuente")
+                self.assertEqual(call.await_count, expected_calls)
 
     async def test_oversized_request_is_not_retried_as_temporary_quota(self) -> None:
         request = httpx.Request("POST", "https://example.invalid")
@@ -442,6 +487,38 @@ class SummarizerTests(unittest.IsolatedAsyncioTestCase):
                         await summarizer.summarize("Fuente")
         call.assert_awaited_once()
         sleep.assert_not_awaited()
+
+    async def test_oversized_request_after_quota_wait_fails_without_another_wait(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        temporary = RateLimitError(
+            "Please try again in 3s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+        oversized = RateLimitError(
+            "Request too large", response=httpx.Response(429, request=request), body=None,
+        )
+        call = AsyncMock(side_effect=[temporary, oversized])
+        with patch("summarizer._summarize_request", new=call):
+            with patch("summarizer.asyncio.sleep", new=AsyncMock()) as sleep:
+                with self.assertLogs("summarizer", level="WARNING"):
+                    with self.assertRaises(RateLimitError):
+                        await summarizer.summarize("Fuente")
+        self.assertEqual(call.await_count, 2)
+        sleep.assert_awaited_once_with(5.0)
+
+    async def test_cancellation_during_quota_wait_stops_retries(self) -> None:
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError(
+            "Please try again in 3s",
+            response=httpx.Response(429, request=request), body=None,
+        )
+        call = AsyncMock(side_effect=error)
+        with patch("summarizer._summarize_request", new=call):
+            with patch("summarizer.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
+                with self.assertLogs("summarizer", level="WARNING"):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await summarizer.summarize("Fuente")
+        call.assert_awaited_once()
 
     async def test_non_transient_api_error_is_not_retried(self) -> None:
         request = httpx.Request("POST", "https://example.invalid")

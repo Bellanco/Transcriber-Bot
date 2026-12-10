@@ -77,9 +77,10 @@ requiere esa llamada adicional.
 
 Si una respuesta se trunca, se divide la entrada afectada y se procesan sus
 partes. Cuando una fusión no cabe en una sola respuesta, se entregan las partes
-completas con un aviso: pueden existir temas repetidos o relaciones sin
-reconciliar entre ellas. No se entrega la respuesta truncada. Este mecanismo
-puede requerir más llamadas y no garantiza que el modelo conserve cada detalle.
+completas; pueden existir temas repetidos o relaciones sin reconciliar entre
+ellas, y la incidencia se registra en los logs. No se entrega la respuesta
+truncada. Este mecanismo puede requerir más llamadas y no garantiza que el modelo
+conserve cada detalle.
 
 Un texto breve requiere una petición; las transcripciones largas requieren una
 por bloque y llamadas adicionales de fusión, ejecutadas secuencialmente, más
@@ -95,8 +96,10 @@ de un resumen pendiente, el mensaje de estado permanece mientras espera su turno
 Si Groq indica un límite temporal, el bot informa de la espera, respeta el mayor
 plazo indicado con un margen adicional y reintenta solo el bloque o la fusión
 afectados. Al continuar, actualiza el estado y conserva los bloques ya procesados.
-Si el reintento se trunca, se subdivide la entrada; ante otros fallos se informa
-del error sin presentar un resumen incompleto.
+Si se repite el límite temporal, vuelve a esperar y reintentar el mismo bloque,
+hasta cuatro veces, con un máximo de 120 segundos por espera. Si el reintento se
+trunca, se subdivide la entrada; ante otros fallos se informa del error sin
+presentar un resumen incompleto.
 
 Las respuestas vacías o JSON incompleto/inválido se reintentan de forma acotada,
 excepto si son el fallo posterior a una espera por cuota. Si persiste el error,
